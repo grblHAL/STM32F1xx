@@ -22,3 +22,9 @@
 [submodule "plugins"]
 	path = plugins
 	url = https://github.com/grblHAL/Plugins_misc/
+[submodule "src/spindle"]
+	path = src/spindle
+	url = https://github.com/grblHAL/Plugins_spindle/
+[submodule "spindle"]
+	path = spindle
+	url = https://github.com/grblHAL/Plugins_spindle/
