@@ -10,7 +10,7 @@
     "i2c_strobe": 1,
     "serial_ports": 2,
     "estop": 1,
-    "pwm_spindle_aux": 3,
+    "spindle_pwm": 1,
     "sdcard": 1,
     "pio_board": "bluepill_f103c8_128k",
     "ldscript": "STM32F103C8TX_FLASH.ld",
