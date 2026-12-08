@@ -41,6 +41,7 @@
         "axes": 5,
         "auto_square": 0,
         "digital_in": 1,
+        "serial_ports": 0,
         "pio_board": "genericSTM32F103RC",
         "ldscript": "STM32F103RCTX_FLASH.ld"
       },
