@@ -19,10 +19,16 @@ typedef struct {
     bool initial_high;
 } tmc_uart_trace_t;
 
-// Reserve TIM3 and DMA1 channel 3. Enable the GPIO clocks before calling.
+// Initialize once, after clock setup. Reserve TIM3, DMA1 channel 3 and the
+// listed GPIOs exclusively. Enable their GPIO clocks first. The board must
+// check package pin availability and leave clocks unchanged after init.
+// Requires 3712 bytes of sample storage and >=128 timer ticks per bit.
+// The bit period is rounded to a multiple of eight ticks (1% tolerance).
 bool tmc_soft_uart_init (const tmc_uart_pin_t *pins, unsigned count, uint32_t baud);
 
-// Synchronous foreground calls. A four-byte request expects eight reply bytes.
+// Serialized foreground calls on registered pins with a running 1 ms HAL tick.
+// Do not call from an ISR or with interrupts masked.
+// A four-byte request expects eight reply bytes.
 // A write sends eight bytes. The caller owns framing checks above the UART layer.
 bool tmc_soft_uart_read (const tmc_uart_pin_t *pin, const uint8_t *request, uint8_t *reply, tmc_uart_trace_t *trace);
 bool tmc_soft_uart_write (const tmc_uart_pin_t *pin, const uint8_t *request);

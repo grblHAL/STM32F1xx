@@ -14,7 +14,8 @@
 #define RX_BITS 232U
 #define RX_SAMPLES (RX_BITS * SAMPLES_PER_BIT)
 
-static uint32_t bit_ticks, timeout_ms, idle_ms;
+static uint32_t bit_ticks, idle_ms, tx_timeout_ms, rx_timeout_ms;
+static uint16_t registered[7]; // One mask per GPIO port A..G.
 static union {
     uint32_t tx[81];
     uint16_t rx[RX_SAMPLES];
@@ -31,50 +32,102 @@ static void set_output (const tmc_uart_pin_t *line, bool output)
     MODIFY_REG(*config, 15U << shift, mode << shift);
 }
 
+static unsigned port_index (GPIO_TypeDef *port)
+{
+    return ((uintptr_t)port - GPIOA_BASE) / (GPIOB_BASE - GPIOA_BASE);
+}
+
+static bool valid_pin (const tmc_uart_pin_t *line)
+{
+    return line && IS_GPIO_ALL_INSTANCE(line->port) && line->pin && !(line->pin & (line->pin - 1U))
+        && (RCC->APB2ENR & (RCC_APB2ENR_IOPAEN << port_index(line->port)));
+}
+
+// DMA requests are ORed together on F1. An idle channel can still have
+// another peripheral configured to trigger it.
+static bool resources_free (void)
+{
+    if (DMA1_Channel3->CCR || DMA1_Channel3->CPAR || DMA1_Channel3->CMAR || DMA1_Channel3->CNDTR
+        || TIM3->CR1 || TIM3->CR2 || TIM3->SMCR || TIM3->DIER || TIM3->CCER
+        || TIM3->CCMR1 || TIM3->CCMR2 || TIM3->PSC)
+        return false;
+
+    if ((RCC->APB2ENR & RCC_APB2ENR_SPI1EN) && (SPI1->CR2 & SPI_CR2_TXDMAEN))
+        return false;
+#ifdef USART3
+    if ((RCC->APB1ENR & RCC_APB1ENR_USART3EN) && (USART3->CR3 & USART_CR3_DMAR))
+        return false;
+#endif
+#if defined(STM32F100xB) || defined(STM32F100xE)
+    // High-density value-line parts may route TIM6/DAC1 to DMA2 instead.
+    if (((RCC->APB1ENR & RCC_APB1ENR_TIM6EN) && (TIM6->DIER & TIM_DIER_UDE))
+        || ((RCC->APB1ENR & RCC_APB1ENR_DACEN) && (DAC->CR & DAC_CR_DMAEN1))) {
+#if defined(DMA2) && defined(AFIO_MAPR2_TIM67_DAC_DMA_REMAP)
+        return (RCC->APB2ENR & RCC_APB2ENR_AFIOEN) && !(AFIO->MAPR2 & AFIO_MAPR2_TIM67_DAC_DMA_REMAP);
+#else
+        return false;
+#endif
+    }
+#endif
+    return true;
+}
+
 bool tmc_soft_uart_init (const tmc_uart_pin_t *pins, unsigned count, uint32_t baud)
 {
+    if (bit_ticks || !pins || !count || count > 7U * 16U || !baud)
+        return false;
+
     uint32_t clock = HAL_RCC_GetPCLK1Freq();
     if (RCC->CFGR & RCC_CFGR_PPRE1_2)
         clock *= 2;
 
-    // Require exact bit and sample periods, with enough time for a DMA beat.
-    if (!pins || !count || !baud || clock % baud)
+    // Round to the nearest whole sample period (e.g. 36 MHz at 40 kbaud).
+    // Keep at least 16 timer cycles per sample and limit rate error to 1%.
+    if (!SystemCoreClock || clock < 1000U || baud > clock / 128U)
         return false;
-    uint32_t ticks = clock / baud;
-    if (ticks % SAMPLES_PER_BIT || ticks < 128 || ticks > 65536)
+    uint32_t ticks = ((clock / baud + SAMPLES_PER_BIT / 2) / SAMPLES_PER_BIT) * SAMPLES_PER_BIT;
+    uint32_t target = ticks * baud;
+    if (ticks > 65536U || clock < target - target / 100U || clock > target + target / 100U)
         return false;
 
+    uint16_t masks[sizeof(registered) / sizeof(*registered)] = {0};
     for (unsigned i = 0; i < count; i++) {
-        uint16_t mask = pins[i].pin;
-        if (!pins[i].port || !mask || (mask & (mask - 1U)))
+        if (!valid_pin(&pins[i]))
             return false;
+        unsigned port = port_index(pins[i].port);
+        if (masks[port] & pins[i].pin)
+            return false;
+        masks[port] |= pins[i].pin;
     }
 
     __HAL_RCC_DMA1_CLK_ENABLE();
-    if (DMA1_Channel3->CCR & DMA_CCR_EN)
-        return false;
-
     __HAL_RCC_TIM3_CLK_ENABLE();
-    if (TIM3->CR1 & TIM_CR1_CEN)
+    if (!resources_free())
         return false;
-
-    for (unsigned i = 0; i < count; i++)
-        set_output(&pins[i], true);
 
     __HAL_RCC_TIM3_FORCE_RESET();
     __HAL_RCC_TIM3_RELEASE_RESET();
+    for (unsigned i = 0; i < count; i++)
+        set_output(&pins[i], true);
+    for (unsigned i = 0; i < sizeof(registered) / sizeof(*registered); i++)
+        registered[i] = masks[i];
+
     bit_ticks = ticks;
-    timeout_ms = RX_BITS * 1000U / baud + 2;
-    idle_ms = 12000U / baud + 2;
+    idle_ms = 12000U * ticks / clock + 2;
+    tx_timeout_ms = 81U * ticks / (clock / 1000U) + 2;
+    rx_timeout_ms = RX_BITS * ticks / (clock / 1000U) + 2;
     return true;
 }
 
 static bool transfer (const tmc_uart_pin_t *line, unsigned length, bool transmit, tmc_uart_trace_t *trace)
 {
     DMA_Channel_TypeDef *dma = DMA1_Channel3;
+    // GPIO IDR requires a word read. DMA stores just the low halfword in RAM.
     uint32_t width = transmit ? DMA_CCR_DIR | DMA_CCR_MSIZE_1 | DMA_CCR_PSIZE_1
-                              : DMA_CCR_MSIZE_0 | DMA_CCR_PSIZE_0;
-    TIM3->ARR = (transmit ? bit_ticks : bit_ticks / SAMPLES_PER_BIT) - 1;
+                              : DMA_CCR_MSIZE_0 | DMA_CCR_PSIZE_1;
+    uint32_t period = transmit ? bit_ticks : bit_ticks / SAMPLES_PER_BIT;
+    uint32_t timeout_ms = transmit ? tx_timeout_ms : rx_timeout_ms;
+    TIM3->ARR = period - 1;
     TIM3->EGR = TIM_EGR_UG;
     TIM3->SR = 0;
     DMA1->IFCR = DMA_IFCR_CGIF3;
@@ -87,10 +140,15 @@ static bool transfer (const tmc_uart_pin_t *line, unsigned length, bool transmit
     TIM3->CR1 = TIM_CR1_CEN;
 
     uint32_t start = HAL_GetTick();
+    // Bound polling even if the HAL tick stops. Allow at least one core
+    // cycle per iteration for the entire transfer plus the timeout margin.
+    uint32_t budget = (SystemCoreClock / 1000U + 1U) * timeout_ms;
     unsigned previous = length;
-    while (!(DMA1->ISR & (DMA_ISR_TCIF3 | DMA_ISR_TEIF3))) {
-        if (HAL_GetTick() - start > timeout_ms)
+    uint32_t status;
+    while (!((status = DMA1->ISR) & (DMA_ISR_TCIF3 | DMA_ISR_TEIF3))) {
+        if (!budget || HAL_GetTick() - start >= timeout_ms)
             break;
+        budget--;
         if (trace) {
             unsigned remaining = dma->CNDTR;
             if (remaining < previous && TIM3->CNT >= bit_ticks / 2) {
@@ -104,16 +162,23 @@ static bool transfer (const tmc_uart_pin_t *line, unsigned length, bool transmit
 
     TIM3->CR1 = 0;
     TIM3->DIER = 0;
+    TIM3->SR = 0;
     dma->CCR = 0;
     __DMB();
-    bool ok = (DMA1->ISR & (DMA_ISR_TCIF3 | DMA_ISR_TEIF3)) == DMA_ISR_TCIF3;
+    bool ok = (status & DMA_ISR_TCIF3) && !(status & DMA_ISR_TEIF3) && !dma->CNDTR;
+    dma->CNDTR = 0;
+    dma->CPAR = 0;
+    dma->CMAR = 0;
     DMA1->IFCR = DMA_IFCR_CGIF3;
     return ok;
 }
 
 static bool send (const tmc_uart_pin_t *line, const uint8_t *data, unsigned length, tmc_uart_trace_t *trace)
 {
-    if (!bit_ticks || __get_IPSR() || __get_PRIMASK())
+    if (!bit_ticks || !data || __get_IPSR() || __get_PRIMASK() || __get_BASEPRI() || __get_FAULTMASK()
+        || !valid_pin(line) || !(registered[port_index(line->port)] & line->pin)
+        || !(RCC->AHBENR & RCC_AHBENR_DMA1EN) || !(RCC->APB1ENR & RCC_APB1ENR_TIM3EN)
+        || !resources_free())
         return false;
 
     unsigned count = 0;
@@ -128,8 +193,9 @@ static bool send (const tmc_uart_pin_t *line, const uint8_t *data, unsigned leng
 
     // Keep at least 12 idle bits between requests for TMC error recovery.
     uint32_t start = HAL_GetTick();
+    uint32_t budget = (SystemCoreClock / 1000U + 1U) * idle_ms;
     while (HAL_GetTick() - start < idle_ms) {
-        if (!(line->port->IDR & line->pin))
+        if (!budget-- || !(line->port->IDR & line->pin))
             return false;
     }
 
@@ -167,7 +233,7 @@ bool tmc_soft_uart_read (const tmc_uart_pin_t *line, const uint8_t *request, uin
 {
     if (trace)
         *trace = (tmc_uart_trace_t){0};
-    if (!send(line, request, 4, trace))
+    if (!reply || !send(line, request, 4, trace))
         return false;
 
     bool ok = transfer(line, RX_SAMPLES, false, NULL);
