@@ -29,6 +29,7 @@
 //#define BOARD_SVM
 //#define BOARD_CREALITY_V4_2_2 // Not tested!
 //#define BOARD_CREALITY_V4_2_7 // Not tested!
+//#define BOARD_GENMITSU_3030_ULTRA // SainSmart Genmitsu 3030-PROVer Ultra, link at 0x08006800 (vendor SD bootloader)
 //#define BOARD_MY_MACHINE // Add my_machine_map.h before enabling this!
 
 // Configuration

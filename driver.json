@@ -201,6 +201,30 @@
       "symbols": {
         "STM32F103xE": ""
       }
+    },
+    {
+      "name": "Genmitsu 3030-PROVer Ultra (SD bootloader)",
+      "notes": "SainSmart controller RYC-GC4D3-V7.1 (GD32F103RCT6). Install: copy firmware.bin to the SD card of the offline Controller and power cycle.",
+      "symbol": "BOARD_GENMITSU_3030_ULTRA",
+      "URL": "https://docs.sainsmart.com/article/6xn8e4dst2-3030-prover-ultra",
+      "MAP": "boards/genmitsu_3030_ultra_map.h",
+      "caps": {
+        "axes": 4,
+        "usb_cdc": 0,
+        "serial_ports": 1,
+        "safety_door": 0,
+        "spindle_dir": 0,
+        "sdcard": 0,
+        "eeprom": 0,
+        "i2c_strobe": 0,
+        "pio_board": "genericSTM32F103RC",
+        "ldscript": "STM32F103RCTX_BL26K_FLASH.ld"
+      },
+      "symbols": {
+        "STM32F103xE": "",
+        "HAS_BOOTLOADER": "",
+        "VECT_TAB_OFFSET": "0x6800"
+      }
     }
   ]
 }
